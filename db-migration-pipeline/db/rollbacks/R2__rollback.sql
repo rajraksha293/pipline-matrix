@@ -1,0 +1,6 @@
+-- R2__rollback.sql
+DROP TABLE IF EXISTS product_tags CASCADE;
+DROP TABLE IF EXISTS tags CASCADE;
+DROP TABLE IF EXISTS daily_sales_summary CASCADE;
+DROP TABLE IF EXISTS product_views CASCADE;
+DROP TABLE IF EXISTS page_views CASCADE;

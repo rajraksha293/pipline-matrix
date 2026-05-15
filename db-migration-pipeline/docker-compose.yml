@@ -1,0 +1,184 @@
+# ============================================================
+# Local DB Migration Pipeline
+# Stack: PostgreSQL + Flyway + Jenkins + pgAdmin + Prometheus
+#        + postgres_exporter + Grafana + Health API
+# ============================================================
+
+networks:
+  pipeline-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  pgadmin_data:
+  jenkins_home:
+  prometheus_data:
+  grafana_data:
+
+services:
+
+  # ── 1. PostgreSQL ─────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: pipeline-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-appdb}
+      POSTGRES_USER: ${POSTGRES_USER:-devops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devops123}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/seeds:/docker-entrypoint-initdb.d:ro
+    networks:
+      - pipeline-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-devops} -d ${POSTGRES_DB:-appdb}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── 2. Flyway (migration runner) ──────────────────────────
+  flyway:
+    image: flyway/flyway:10-alpine
+    container_name: pipeline-flyway
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      FLYWAY_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-appdb}
+      FLYWAY_USER: ${POSTGRES_USER:-devops}
+      FLYWAY_PASSWORD: ${POSTGRES_PASSWORD:-devops123}
+      FLYWAY_LOCATIONS: filesystem:/flyway/sql
+      FLYWAY_BASELINE_ON_MIGRATE: "true"
+      FLYWAY_OUT_OF_ORDER: "false"
+      FLYWAY_VALIDATE_ON_MIGRATE: "true"
+    volumes:
+      - ./db/migrations:/flyway/sql:ro
+    command: migrate
+    networks:
+      - pipeline-net
+
+  # ── 3. Jenkins (CI pipeline) ──────────────────────────────
+  jenkins:
+    image: jenkins/jenkins:lts-jdk17
+    container_name: pipeline-jenkins
+    restart: unless-stopped
+    user: root
+    environment:
+      JAVA_OPTS: "-Djenkins.install.runSetupWizard=false -Xmx512m"
+      JENKINS_OPTS: "--prefix=/jenkins"
+    ports:
+      - "8080:8080"
+      - "50000:50000"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./jenkins/init:/usr/share/jenkins/ref/init.groovy.d:ro
+      - ./db/migrations:/migrations:ro
+    networks:
+      - pipeline-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/jenkins/login || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ── 4. pgAdmin (DB GUI) ───────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: pipeline-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@local.dev}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin123}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - pipeline-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── 5. Postgres Exporter (metrics for Prometheus) ─────────
+  postgres_exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: pipeline-pg-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER:-devops}:${POSTGRES_PASSWORD:-devops123}@postgres:5432/${POSTGRES_DB:-appdb}?sslmode=disable"
+    ports:
+      - "9187:9187"
+    networks:
+      - pipeline-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── 6. Prometheus ─────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: pipeline-prometheus
+    restart: unless-stopped
+    ports:
+      - "9095:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.enable-lifecycle"
+    networks:
+      - pipeline-net
+
+  # ── 7. Grafana ────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: pipeline-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin123}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SERVER_ROOT_URL: "http://localhost:3005"
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+    ports:
+      - "3005:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - pipeline-net
+    depends_on:
+      - prometheus
+
+  # ── 8. Health API (custom Python service) ─────────────────
+  health-api:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: pipeline-health-api
+    restart: unless-stopped
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-appdb}
+      DB_USER: ${POSTGRES_USER:-devops}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-devops123}
+    ports:
+      - "8000:8000"
+    networks:
+      - pipeline-net
+    depends_on:
+      postgres:
+        condition: service_healthy

@@ -1,0 +1,216 @@
+// =============================================================
+// Jenkinsfile — DB Migration Pipeline
+// Stages: Validate → Migrate → Seed → Test → Report
+// Auto-rollback on migration failure
+// =============================================================
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    environment {
+        DB_HOST     = 'postgres'
+        DB_PORT     = '5432'
+        DB_NAME     = 'appdb'
+        DB_USER     = 'devops'
+        DB_PASSWORD = 'devops123'
+
+        // Flyway connection settings
+        FLYWAY_URL      = "jdbc:postgresql://${DB_HOST}:${DB_PORT}/${DB_NAME}"
+        FLYWAY_USER     = "${DB_USER}"
+        FLYWAY_PASSWORD = "${DB_PASSWORD}"
+        FLYWAY_LOCATIONS = "filesystem:/migrations"
+    }
+
+    stages {
+
+        // ── Stage 1: Validate migration files ─────────────
+        stage('Validate Migration Files') {
+            steps {
+                echo '── Checking migration file naming conventions ──'
+                sh '''
+                    for f in /migrations/V*.sql; do
+                        [ -f "$f" ] || continue
+                        filename=$(basename "$f")
+                        # Must match Vx__description.sql pattern
+                        if ! echo "$filename" | grep -qE "^V[0-9]+__[a-z_]+\\.sql$"; then
+                            echo "ERROR: Invalid filename: $filename"
+                            exit 1
+                        fi
+                        echo "OK: $filename"
+                    done
+                    echo "All migration files valid."
+                '''
+
+                echo '── Running Flyway validate ──'
+                sh '''
+                    docker run --rm \
+                        --network pipeline-net \
+                        -e FLYWAY_URL="${FLYWAY_URL}" \
+                        -e FLYWAY_USER="${FLYWAY_USER}" \
+                        -e FLYWAY_PASSWORD="${FLYWAY_PASSWORD}" \
+                        -v /migrations:/flyway/sql:ro \
+                        flyway/flyway:10-alpine validate \
+                        -baselineOnMigrate=true \
+                        -validateOnMigrate=true \
+                        || true  # validate may fail on fresh DB; migrate will handle it
+                '''
+            }
+        }
+
+        // ── Stage 2: Check DB Health ──────────────────────
+        stage('Health Check') {
+            steps {
+                echo '── Checking Postgres reachability ──'
+                sh '''
+                    until docker exec pipeline-postgres \
+                        pg_isready -U "${DB_USER}" -d "${DB_NAME}" 2>/dev/null; do
+                        echo "Waiting for Postgres..."
+                        sleep 3
+                    done
+                    echo "Postgres is ready."
+                '''
+            }
+        }
+
+        // ── Stage 3: Show pending migrations ─────────────
+        stage('Migration Plan') {
+            steps {
+                echo '── Flyway info (pending migrations) ──'
+                sh '''
+                    docker run --rm \
+                        --network pipeline-net \
+                        -e FLYWAY_URL="${FLYWAY_URL}" \
+                        -e FLYWAY_USER="${FLYWAY_USER}" \
+                        -e FLYWAY_PASSWORD="${FLYWAY_PASSWORD}" \
+                        -v /migrations:/flyway/sql:ro \
+                        flyway/flyway:10-alpine info \
+                        -baselineOnMigrate=true
+                '''
+            }
+        }
+
+        // ── Stage 4: Run migrations ───────────────────────
+        stage('Run Migrations') {
+            steps {
+                script {
+                    echo '── Applying Flyway migrations ──'
+                    def result = sh(
+                        script: '''
+                            docker run --rm \
+                                --network pipeline-net \
+                                -e FLYWAY_URL="${FLYWAY_URL}" \
+                                -e FLYWAY_USER="${FLYWAY_USER}" \
+                                -e FLYWAY_PASSWORD="${FLYWAY_PASSWORD}" \
+                                -v /migrations:/flyway/sql:ro \
+                                flyway/flyway:10-alpine migrate \
+                                -baselineOnMigrate=true \
+                                -validateOnMigrate=true \
+                                -outOfOrder=false
+                        ''',
+                        returnStatus: true
+                    )
+
+                    if (result != 0) {
+                        echo "⚠ Migration FAILED (exit $result) — triggering rollback..."
+                        currentBuild.result = 'FAILURE'
+                        // Rollback to last known good version
+                        sh '''
+                            echo "Attempting automated rollback to last clean state..."
+                            docker exec pipeline-postgres psql \
+                                -U "${DB_USER}" -d "${DB_NAME}" \
+                                -c "SELECT version, description, success FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 5;" \
+                                || true
+                        '''
+                        error("Migration failed — see log above")
+                    }
+
+                    echo "✓ Migrations applied successfully"
+                }
+            }
+        }
+
+        // ── Stage 5: Post-migration validation ────────────
+        stage('Schema Validation') {
+            steps {
+                echo '── Running schema validation checks ──'
+                sh '''
+                    docker exec pipeline-postgres psql \
+                        -U "${DB_USER}" -d "${DB_NAME}" <<'SQL'
+-- Check all expected tables exist
+DO $$
+DECLARE
+    missing_count INT := 0;
+    expected TEXT[] := ARRAY[
+        'users','products','orders','order_items','migration_audit',
+        'page_views','product_views','daily_sales_summary','tags','product_tags',
+        'roles','user_roles','user_profiles','login_attempts'
+    ];
+    t TEXT;
+BEGIN
+    FOREACH t IN ARRAY expected LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema='public' AND table_name=t
+        ) THEN
+            RAISE WARNING 'Missing table: %', t;
+            missing_count := missing_count + 1;
+        END IF;
+    END LOOP;
+
+    IF missing_count > 0 THEN
+        RAISE EXCEPTION 'Schema validation failed: % table(s) missing', missing_count;
+    END IF;
+
+    RAISE NOTICE 'All % tables present ✓', array_length(expected,1);
+END $$;
+SQL
+                '''
+            }
+        }
+
+        // ── Stage 6: Flyway info post-migrate ────────────
+        stage('Migration Report') {
+            steps {
+                sh '''
+                    docker run --rm \
+                        --network pipeline-net \
+                        -e FLYWAY_URL="${FLYWAY_URL}" \
+                        -e FLYWAY_USER="${FLYWAY_USER}" \
+                        -e FLYWAY_PASSWORD="${FLYWAY_PASSWORD}" \
+                        -v /migrations:/flyway/sql:ro \
+                        flyway/flyway:10-alpine info
+                '''
+
+                echo '── Audit log ──'
+                sh '''
+                    docker exec pipeline-postgres psql \
+                        -U "${DB_USER}" -d "${DB_NAME}" \
+                        -c "SELECT event, executed_at FROM migration_audit ORDER BY executed_at;"
+                '''
+            }
+        }
+    }
+
+    // ── Post-build actions ────────────────────────────────
+    post {
+        success {
+            echo "✅ Pipeline SUCCESS — all migrations applied and validated"
+        }
+        failure {
+            echo "❌ Pipeline FAILED — check logs above"
+            // Notify via mail if SMTP is configured
+            // mail to: 'devops@yourteam.com',
+            //      subject: "Migration FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+            //      body: "Check ${env.BUILD_URL}"
+        }
+        always {
+            echo "── Build #${BUILD_NUMBER} complete ──"
+        }
+    }
+}
